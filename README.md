@@ -231,7 +231,7 @@ skytower/               플러그인 본체 (이 디렉토리가 ~/.hermes/plugi
   plugin.yaml           매니페스트: 이름, 의존성, 환경 변수
   __init__.py           register(ctx) 진입점
   adapter.py            SkyTowerAdapter — Socket.IO 접속, 메시지 중계, 스트리밍, 스레드, 공유 방, 페르소나 두 겹
-  confinement.py        공유 프로젝트 방의 도구 호출을 작업 폴더 안으로 제한하는 훅
+  confinement.py        공유 프로젝트 방의 도구 호출을 소유자가 연 범위(파일·명령 권한, 작업 폴더) 안으로 제한하는 훅
   usage_report.py       API 호출마다 토큰을 세션 몫에 쌓아 답에 싣는 훅 (usage · context)
   skytower_files.py     웹 UI 파일 브라우저용 file:* 이벤트 핸들러
 scripts/                설치 스크립트 (bash, PowerShell, CMD)
