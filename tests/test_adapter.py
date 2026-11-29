@@ -726,6 +726,61 @@ class TestSharedRooms:
         await adapter._handle_relay_message(self._shared_payload(agent_persona="B", conversation_id=41))
         assert "갱신되었습니다" not in adapter.handle_message.call_args[0][0].channel_prompt, "a different room is not a change"
 
+    # ── 이슈에서 시작한 방 (skytower 작업 3단계) ──
+    _ISSUE = {"provider": "github", "repo": "acme/web", "type": "issue", "number": 123,
+              "title": "로그인 버그", "url": "https://github.com/acme/web/issues/123"}
+
+    @pytest.mark.asyncio
+    async def test_work_item_layer_comes_after_project_prompt(self):
+        adapter = _make_adapter(channel_prompts={"40": "항상 한국어로"})
+        adapter.handle_message = AsyncMock()
+        await adapter._handle_relay_message(self._shared_payload(work_items=[self._ISSUE]))
+        prompt = adapter.handle_message.call_args[0][0].channel_prompt
+        assert "이 방은 GitHub acme/web#123 「로그인 버그」(https://github.com/acme/web/issues/123) 을 처리하는 방입니다." in prompt
+        assert "`issue-123-…`" in prompt and "`Fixes acme/web#123`" in prompt
+        assert prompt.index("너는 Acme 팀 비서다") < prompt.index("acme/web#123") < prompt.index("항상 한국어로")
+
+    @pytest.mark.asyncio
+    async def test_work_item_layer_in_personal_room(self):
+        adapter = _make_adapter()
+        adapter.handle_message = AsyncMock()
+        await adapter._handle_relay_message({
+            "direction": "outbound", "type": "text", "content": "시작해 줘",
+            "user_id": 7, "conversation_id": 3, "id": 1, "shared": False,
+            "agent_persona": "한국어로 짧게 답한다", "work_items": [self._ISSUE],
+        })
+        prompt = adapter.handle_message.call_args[0][0].channel_prompt
+        assert prompt.startswith("한국어로 짧게 답한다")
+        assert "GitHub acme/web#123" in prompt
+
+    @pytest.mark.asyncio
+    async def test_work_item_layer_is_stable_across_messages(self):
+        # 같은 방의 같은 항목이면 매 메시지 같은 문장 — 프롬프트 캐시가 산다
+        adapter = _make_adapter()
+        adapter.handle_message = AsyncMock()
+        prompts = []
+        for _ in range(2):
+            await adapter._handle_relay_message(self._shared_payload(work_items=[self._ISSUE]))
+            prompts.append(adapter.handle_message.call_args[0][0].channel_prompt)
+        assert prompts[0] == prompts[1]
+
+    def test_work_item_prompt_lists_several_and_skips_branch_rule_for_pr_only(self):
+        from skytower_plugin.adapter import _work_item_prompt
+        pr = {"repo": "acme/web", "type": "pr", "number": 130, "title": "로그인 고침", "url": "https://github.com/acme/web/pull/130"}
+        both = _work_item_prompt([self._ISSUE, pr])
+        assert both.startswith("이 방은 아래 GitHub 작업을 처리하는 방입니다.")
+        assert "- 이슈 GitHub acme/web#123" in both and "- PR GitHub acme/web#130" in both
+        assert "`Fixes acme/web#123`" in both, "the branch rule follows the issue"
+        only_pr = _work_item_prompt([pr])
+        assert only_pr == "이 방은 GitHub acme/web#130 「로그인 고침」(https://github.com/acme/web/pull/130) 을 처리하는 방입니다."
+
+    def test_bad_work_items_add_nothing(self):
+        from skytower_plugin.adapter import _work_item_prompt
+        assert _work_item_prompt(None) is None
+        assert _work_item_prompt("acme/web#1") is None
+        assert _work_item_prompt([]) is None
+        assert _work_item_prompt([{"repo": "", "number": 1}, {"repo": "acme/web", "number": "x"}, "junk"]) is None
+
     @pytest.mark.asyncio
     async def test_unmentioned_shared_message_is_dropped(self):
         adapter = _make_adapter()
