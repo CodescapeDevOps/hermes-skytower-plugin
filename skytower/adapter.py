@@ -231,6 +231,18 @@ def _project_prompt(project: Optional[dict], participants: Optional[list]) -> Op
     return "\n".join(lines) or None
 
 
+def _personal_permissions_prompt(permissions: Any) -> Optional[str]:
+    """개인 방인데 relay 가 permissions 를 실어 보냈으면(에이전트 소유자가 아닌 사람, skytower ADR 0020) 그 한계를 알린다.
+    도구는 confinement 훅이 실제로 막는다. permissions 가 없으면(소유자) 아무것도 붙이지 않는다."""
+    if not isinstance(permissions, dict) or permissions.get("commands"):
+        return None
+    if permissions.get("files"):
+        return ("이 대화 상대는 에이전트 소유자가 아니어서 명령 실행이 꺼져 있습니다. 파일 읽기와 웹 검색은 할 수 있지만 "
+                "명령·코드 실행과 파일 쓰기는 할 수 없습니다.")
+    return ("이 대화 상대는 에이전트 소유자가 아니어서 파일 읽기와 명령 실행이 꺼져 있습니다. 대화와 웹 검색으로만 돕고, "
+            "이 PC 의 파일을 읽거나 명령을 실행하지 마세요. 함께 작업하려면 소유자에게 친구 초대를 요청하라고 안내하세요.")
+
+
 def _join_prompt_layers(*layers: Optional[str]) -> Optional[str]:
     """비어 있지 않은 겹을 빈 줄 하나로 잇는다. 순서가 곧 우선순위다 — 뒤가 앞을 덮는다."""
     parts = [str(layer).strip() for layer in layers if layer and str(layer).strip()]
@@ -663,7 +675,8 @@ class SkyTowerAdapter(BasePlatformAdapter):
         #   project.persona  그 공유 프로젝트에서의 역할 — 공유 방에만. "이 방에서 무엇을 하는가"
         # 그 뒤에 이 게이트웨이 설정의 channel_prompts. 뒤가 앞을 덮으므로 충돌하면 방에 가까운 쪽이 이긴다.
         agent_persona = (data.get("agent_persona") or "").strip() or None
-        project_prompt = _project_prompt(data.get("project"), data.get("participants")) if shared else None
+        project_prompt = (_project_prompt(data.get("project"), data.get("participants")) if shared
+                          else _personal_permissions_prompt(data.get("permissions")))
         channel_prompt = _join_prompt_layers(
             agent_persona, project_prompt, resolve_channel_prompt(extra, _lookup_id, _parent_id)
         )
@@ -717,13 +730,15 @@ class SkyTowerAdapter(BasePlatformAdapter):
             self._session_key_by_chat[chat_id] = session_key
 
         # 공유 프로젝트 방의 작업 폴더와 권한: 이 세션의 도구 호출을 소유자가 연 범위 안으로 제한한다
-        # (confinement.py, ADR 0019). 개인 방은 제한을 푼다. 공유 방에 permissions 가 없으면 파일·명령 끔으로 본다.
+        # (confinement.py, ADR 0019). 공유 방에 permissions 가 없으면 파일·명령 끔으로 본다.
+        # 개인 방은 보통 제한이 없지만, 에이전트 소유자가 아닌 사람의 개인 방에는 relay 가 top-level permissions
+        # (파일·명령 끔)를 싣는다 (ADR 0020) — 그때는 같은 규칙으로 막는다. 없으면(소유자) 제한을 푼다.
         if confinement is not None:
             try:
                 confinement.remember(
                     self._source_session_key(source),
                     (project or {}).get("workdir") if shared else None,
-                    ((project or {}).get("permissions") or {}) if shared else None,
+                    ((project or {}).get("permissions") or {}) if shared else data.get("permissions"),
                 )
             except Exception as exc:
                 logger.warning("skytower: confinement.remember failed (message still delivered): %s", exc)
