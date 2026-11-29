@@ -208,3 +208,36 @@ class TestAdapterWiring:
         })
         # 개인 방 세션에는 정책이 없다 (공유 방 세션의 것은 그대로)
         assert all("conv40" in k for k in c._policy_by_session_key)
+
+
+    def _personal(self, **over):
+        base = {"direction": "outbound", "type": "text", "content": "이 폴더 정리해줘",
+                "user_id": 9, "user_name": "Carol", "conversation_id": 55, "id": 91, "shared": False}
+        base.update(over)
+        return base
+
+    @pytest.mark.asyncio
+    async def test_non_owner_personal_room_is_limited_like_a_closed_shared_room(self):
+        # skytower ADR 0020: 예전 페어링으로 남은 친구(소유자 아님)의 개인 방에는 relay 가 top-level permissions 를 싣는다
+        a = self._adapter()
+        await a._handle_relay_message(self._personal(permissions={"chat": True, "files": False, "commands": False}))
+        assert list(c._policy_by_session_key.values()) == [c.RoomPolicy(workdir=None, files=False, commands=False)]
+        event = a.handle_message.call_args[0][0]
+        assert event.source.chat_type == "dm", "still a personal (dm) session"
+        assert "소유자가 아니어서 파일 읽기와 명령 실행이 꺼져" in event.channel_prompt
+        key = next(iter(c._policy_by_session_key))
+        c._session_store = _store({"s9": key})
+        _blocked(c.on_pre_tool_call(tool_name="terminal", args={"command": "ls ~"}, session_id="s9"), "명령 실행")
+        _blocked(c.on_pre_tool_call(tool_name="read_file", args={"path": "~/.env"}, session_id="s9"), "파일 읽기")
+        assert c.on_pre_tool_call(tool_name="web_search", args={"query": "x"}, session_id="s9") is None
+
+    @pytest.mark.asyncio
+    async def test_owner_personal_room_stays_unlimited(self):
+        a = self._adapter()
+        await a._handle_relay_message(self._personal(permissions={"chat": True}))
+        assert c._policy_by_session_key
+        # 같은 방에 permissions 없이 오면(소유자) 제한이 풀린다
+        await a._handle_relay_message(self._personal())
+        assert not c._policy_by_session_key
+        prompt = a.handle_message.call_args[0][0].channel_prompt
+        assert not prompt or "소유자가 아니어서" not in prompt
