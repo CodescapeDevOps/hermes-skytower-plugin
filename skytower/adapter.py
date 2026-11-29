@@ -243,6 +243,41 @@ def _personal_permissions_prompt(permissions: Any) -> Optional[str]:
             "이 PC 의 파일을 읽거나 명령을 실행하지 마세요. 함께 작업하려면 소유자에게 친구 초대를 요청하라고 안내하세요.")
 
 
+def _work_item_prompt(work_items: Any) -> Optional[str]:
+    """이슈에서 시작한 방이면 그 GitHub 이슈·PR 을 알린다 (skytower 작업 3단계, docs/plans/2026-11-tasks-github.md).
+
+    relay 가 맥락에 ``work_items: [{provider, repo, type, number, title, url}]`` 를 싣는다. 개인 방에도 온다.
+    본문과 최근 댓글은 방의 첫 메시지에 첨부로 한 번 오고, 이 겹은 매 메시지에 같은 문장으로 붙는다
+    (값이 같으면 프롬프트 앞부분이 같아 캐시가 산다). 없거나 모양이 틀리면 아무것도 붙이지 않는다.
+    """
+    if not isinstance(work_items, list):
+        return None
+    items = [w for w in work_items
+             if isinstance(w, dict) and str(w.get("repo") or "").strip() and str(w.get("number") or "").isdigit()]
+    if not items:
+        return None
+
+    def ref(w: dict) -> str:
+        return f"{str(w['repo']).strip()}#{w['number']}"
+
+    def describe(w: dict) -> str:
+        title = str(w.get("title") or "").strip()
+        url = str(w.get("url") or "").strip()
+        return f"GitHub {ref(w)}" + (f" 「{title}」" if title else "") + (f"({url})" if url else "")
+
+    lines: List[str] = []
+    if len(items) == 1:
+        lines.append(f"이 방은 {describe(items[0])} 을 처리하는 방입니다.")
+    else:
+        lines.append("이 방은 아래 GitHub 작업을 처리하는 방입니다.")
+        lines.extend(f"- {'PR' if w.get('type') == 'pr' else '이슈'} {describe(w)}" for w in items)
+    # 브랜치·커밋 규칙은 이슈 기준이다. PR 만 있으면 그 PR 에서 이어 작업한다.
+    issue = next((w for w in items if w.get("type") != "pr"), None)
+    if issue:
+        lines.append(f"브랜치를 만들면 `issue-{issue['number']}-…` 으로 짓고, 커밋 메시지와 PR 설명에 `Fixes {ref(issue)}` 을 넣으세요.")
+    return "\n".join(lines)
+
+
 def _join_prompt_layers(*layers: Optional[str]) -> Optional[str]:
     """비어 있지 않은 겹을 빈 줄 하나로 잇는다. 순서가 곧 우선순위다 — 뒤가 앞을 덮는다."""
     parts = [str(layer).strip() for layer in layers if layer and str(layer).strip()]
@@ -677,8 +712,10 @@ class SkyTowerAdapter(BasePlatformAdapter):
         agent_persona = (data.get("agent_persona") or "").strip() or None
         project_prompt = (_project_prompt(data.get("project"), data.get("participants")) if shared
                           else _personal_permissions_prompt(data.get("permissions")))
+        # 이슈에서 시작한 방이면 그 이슈·PR (작업 3단계) — 프로젝트 겹 뒤, 설정의 channel_prompts 앞
+        work_prompt = _work_item_prompt(data.get("work_items"))
         channel_prompt = _join_prompt_layers(
-            agent_persona, project_prompt, resolve_channel_prompt(extra, _lookup_id, _parent_id)
+            agent_persona, project_prompt, work_prompt, resolve_channel_prompt(extra, _lookup_id, _parent_id)
         )
         # 지문은 성격·역할 본문만 본다 — 참여자가 바뀌어 project_prompt 가 달라진 것은 "역할 갱신" 이 아니다.
         _proj = data.get("project") if shared and isinstance(data.get("project"), dict) else {}
