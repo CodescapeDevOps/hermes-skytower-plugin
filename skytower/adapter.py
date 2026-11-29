@@ -216,6 +216,15 @@ def _project_prompt(project: Optional[dict], participants: Optional[list]) -> Op
     workdir = (project.get("workdir") or "").strip()
     if workdir:
         lines.append(f"이 프로젝트의 작업 폴더는 `{workdir}` 입니다. 파일 작업은 이 폴더 안에서만 하세요.")
+    # 소유자가 이 방에 연 범위 (ADR 0019). 도구는 confinement 훅이 실제로 막고, 여기서는 시도하지 않도록 미리 알린다.
+    perms = project.get("permissions") if isinstance(project.get("permissions"), dict) else {}
+    if not perms.get("commands"):
+        if perms.get("files"):
+            lines.append("이 방에서는 에이전트 소유자가 명령 실행을 허용하지 않았습니다. 파일 읽기와 웹 검색은 할 수 있지만, "
+                         "명령·코드 실행과 파일 쓰기는 할 수 없습니다. 필요하면 소유자에게 허용을 요청하라고 안내하세요.")
+        else:
+            lines.append("이 방에서는 에이전트 소유자가 파일 읽기와 명령 실행을 허용하지 않았습니다. 대화와 웹 검색으로만 돕고, "
+                         "소유자 PC 의 파일을 읽거나 명령을 실행하지 마세요. 필요하면 소유자에게 허용을 요청하라고 안내하세요.")
     names = [str(p.get("name")) for p in (participants or []) if isinstance(p, dict) and p.get("name")]
     if names:
         lines.append("참여자: " + ", ".join(names) + ". 메시지 앞의 [이름] 이 화자입니다.")
@@ -707,13 +716,14 @@ class SkyTowerAdapter(BasePlatformAdapter):
             self._current_session_key.set(session_key)
             self._session_key_by_chat[chat_id] = session_key
 
-        # 공유 프로젝트 방의 작업 폴더: 이 세션의 도구 호출을 그 폴더 안으로 제한한다
-        # (confinement.py). 개인 방이나 폴더가 없는 프로젝트는 제한을 푼다.
+        # 공유 프로젝트 방의 작업 폴더와 권한: 이 세션의 도구 호출을 소유자가 연 범위 안으로 제한한다
+        # (confinement.py, ADR 0019). 개인 방은 제한을 푼다. 공유 방에 permissions 가 없으면 파일·명령 끔으로 본다.
         if confinement is not None:
             try:
                 confinement.remember(
                     self._source_session_key(source),
                     (project or {}).get("workdir") if shared else None,
+                    ((project or {}).get("permissions") or {}) if shared else None,
                 )
             except Exception as exc:
                 logger.warning("skytower: confinement.remember failed (message still delivered): %s", exc)
