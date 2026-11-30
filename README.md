@@ -246,14 +246,41 @@ docs/                   설계 배경 문서
 
 테스트는 upstream Hermes 소스를 import합니다. 체크아웃 위치를 `HERMES_AGENT_SRC`로 알려주거나, 이 저장소 옆에 `hermes-agent/`로 두면 자동으로 찾습니다.
 
+macOS·Linux:
+
 ```bash
 # upstream 체크아웃과 그 개발 환경 준비 (한 번만)
 git clone https://github.com/NousResearch/hermes-agent.git ../hermes-agent
-(cd ../hermes-agent && uv sync --frozen --python 3.14 --group dev && uv pip install "python-socketio[asyncio_client]")
+(cd ../hermes-agent && uv sync --frozen --python 3.14 --group dev && uv pip install --python .venv/bin/python "python-socketio[asyncio_client]>=5.11,<6")
 
-# 테스트 실행
+# 린트와 테스트 실행
+../hermes-agent/.venv/bin/python -m ruff check skytower tests
 HERMES_AGENT_SRC=../hermes-agent ../hermes-agent/.venv/bin/python -m pytest -q
 ```
+
+Windows (PowerShell):
+
+```powershell
+# upstream 체크아웃과 그 개발 환경 준비 (한 번만)
+git clone https://github.com/NousResearch/hermes-agent.git ..\hermes-agent
+Push-Location ..\hermes-agent
+uv sync --frozen --python 3.14 --group dev
+uv pip install --python .venv\Scripts\python.exe "python-socketio[asyncio_client]>=5.11,<6"
+Pop-Location
+
+# 린트와 테스트 실행 (hermes-agent 가 옆에 있으면 HERMES_AGENT_SRC 없이도 찾는다)
+..\hermes-agent\.venv\Scripts\python.exe -m ruff check skytower tests
+..\hermes-agent\.venv\Scripts\python.exe -m pytest -q
+```
+
+Windows 에서는 POSIX 전용 테스트 2개가 건너뛰어진다 (`skipped`).
+
+주의할 점:
+
+- 테스트는 PATH 의 `python` 이 아니라 위처럼 hermes-agent 의 `.venv` python 으로 돌린다. 다른 python 에는 `python-socketio` 가 없을 수 있다. 그러면 플러그인이 등록되지 않고 `test_apply_env_overrides_sets_platform` 이 실패한다.
+- 셸에 다른 가상환경이 켜져 있으면(`VIRTUAL_ENV`), `uv pip install` 은 그 환경에 설치한다. 그래서 위 명령은 `--python` 으로 대상을 정해 둔다.
+- `uv sync` 는 `uv.lock` 에 없는 패키지를 지운다. `uv sync` 를 다시 돌렸으면 `python-socketio` 도 다시 설치한다.
+- 옆의 `hermes-agent` 가 upstream main 보다 오래됐으면, 새 upstream API 를 쓰는 테스트가 ImportError 로 실패한다 (예: `AUTO_CACHE_TTL`). 최신으로 맞추려면 hermes-agent 에서 `git pull` 하고 위 준비 명령을 다시 돌린다.
 
 테스트 하네스(`tests/conftest.py`)는 임시 `HERMES_HOME`에 플러그인을 복사하고 활성화한 뒤 upstream의 실제 플러그인 탐색으로 로드합니다. 운영 환경과 같은 경로를 타므로 레지스트리 등록 문제를 테스트에서 잡을 수 있습니다.
 
