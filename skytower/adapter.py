@@ -74,6 +74,13 @@ except Exception as _usage_exc:  # pragma: no cover - 배포 환경 차이
     usage_report = None
     logging.getLogger(__name__).warning("skytower: usage report unavailable, replies go without usage: %s", _usage_exc)
 
+# 에이전트의 git 이 인증 창에서 멈추지 않게 하는 막기(git_guard.py)도 부가 기능이다. 없으면 막기 없이 돈다.
+try:
+    from . import git_guard
+except Exception as _git_guard_exc:  # pragma: no cover - 배포 환경 차이
+    git_guard = None
+    logging.getLogger(__name__).warning("skytower: git prompt guard unavailable: %s", _git_guard_exc)
+
 logger = logging.getLogger(__name__)
 
 # 본문 앞쪽의 @멘션들. 제목을 만들 때 떼어 낸다 (relay 의 즉시 제목과 같은 규칙).
@@ -449,10 +456,27 @@ class SkyTowerAdapter(BasePlatformAdapter):
 
     # ── Connection ────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _apply_git_prompt_guard() -> None:
+        """에이전트의 git 이 묻지 않고 바로 실패하게 게이트웨이 환경을 맞춘다 (git_guard.py). 실패해도 접속은 막지 않는다."""
+        if git_guard is None:
+            return
+        try:
+            changed = git_guard.apply_env()
+            if not git_guard.is_active():
+                logger.info("SkyTower: git prompt guard off (%s=0)", git_guard.SWITCH_ENV)
+            elif changed:
+                logger.info("SkyTower: git prompt guard on — set %s", ", ".join(changed))
+        except Exception as exc:  # pragma: no cover - 방어
+            logger.warning("SkyTower: git prompt guard not applied: %s", exc)
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not self._relay_url:
             logger.error("SKYTOWER_URL is not set")
             return False
+
+        # 다시 붙을 때도 부른다 (같은 값이면 바꾸지 않는다).
+        self._apply_git_prompt_guard()
 
         import socketio
 
@@ -1559,3 +1583,9 @@ def register(ctx) -> None:
             usage_report.register_hooks(ctx)
         except Exception as exc:
             logging.getLogger(__name__).warning("skytower: usage hooks not registered: %s", exc)
+    # git 인증 실패에 안내 붙이기. 막기는 connect() 에서 켜고, 훅은 켜진 프로세스에서만 붙인다 (git_guard.py).
+    if git_guard is not None:
+        try:
+            git_guard.register_hooks(ctx)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("skytower: git guard hook not registered: %s", exc)

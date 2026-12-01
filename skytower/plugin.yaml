@@ -40,3 +40,7 @@ optional_env:
     description: "Web terminal (term:* events). Set 0 to refuse terminal sessions on this PC"
     prompt: "Allow web terminal sessions? (1/0)"
     password: false
+  - name: SKYTOWER_GIT_PROMPT_GUARD
+    description: "Make the agent's git fail fast instead of opening a credential prompt or window (default on). Set 0 to turn off"
+    prompt: "Stop agent git from showing credential prompts? (1/0)"
+    password: false
