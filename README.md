@@ -187,6 +187,30 @@ gh auth setup-git    # git 이 gh 의 인증을 쓰게 한다
 
 또는 그 계정의 터미널에서 비공개 저장소에 `git pull` 을 한 번 직접 해서 Git Credential Manager 에 로그인해 둡니다.
 
+**인증의 범위를 좁혀 두기 (권장)**
+
+여기 저장한 인증은 그 OS 계정에서 도는 git 이 모두 씁니다. 에이전트도 `gh auth token` 이나 `git credential fill` 로 토큰을
+꺼낼 수 있습니다. Hermes 는 터미널 출력에 나온 토큰(`ghp_` · `gho_` · `github_pat_` 등)을 가리지만, 토큰을 파일에 쓰거나
+다른 명령에 넘기는 것까지 막지는 못합니다. 그래서 토큰이 할 수 있는 일을 처음부터 좁혀 둡니다.
+
+1. 브라우저 로그인 대신 **fine-grained personal access token** 을 씁니다.
+   - 브라우저로 로그인한 `gh auth login` 의 토큰은 그 GitHub 계정이 접근하는 모든 저장소에 쓸 수 있고, 만료가 없습니다.
+   - 만드는 곳: GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens
+     - Repository access: 에이전트가 다룰 저장소만 고릅니다.
+     - Permissions: `Contents` 읽기·쓰기. 에이전트가 PR 도 만들면 `Pull requests` 읽기·쓰기, 워크플로 파일을 고치면
+       `Workflows` 읽기·쓰기를 더합니다.
+     - Expiration: 짧게 둡니다 (예: 90일). 만료되면 같은 방법으로 새 토큰을 넣습니다.
+     - 조직의 저장소는 조직이 fine-grained token 을 허용해야 하고, 조직 관리자의 승인이 필요할 수 있습니다.
+   - 넣는 법: `gh auth login` → GitHub.com → HTTPS → "Paste an authentication token" 에 붙여 넣고, 이어서 `gh auth setup-git`.
+     토큰을 파일로 남기지 않아도 됩니다.
+2. 저장소의 기본 브랜치(main)에 브랜치 보호 규칙을 겁니다. 에이전트가 잘못 push 해도 main 은 PR 로만 바뀝니다.
+3. 공유 프로젝트 방에는 명령 권한을 꼭 필요할 때만 엽니다. 열면 그 방 사람의 지시로 에이전트가 PC 주인의 인증으로 push 할 수 있습니다.
+4. 가능하면 에이전트를 사람이 쓰지 않는 별도 OS 계정으로 돌립니다. `gh auth setup-git` 은 그 계정에서 github.com 에 쓰는
+   git 인증을 gh 로 바꾸므로, 같은 계정에서 사람이 쓰는 git 도 이 좁힌 토큰을 쓰게 됩니다.
+
+Skytower 가 GitHub 토큰을 보관했다가 에이전트에 건네주는 방식은 검토 뒤 하지 않기로 했습니다 (skytower #167).
+서버가 모든 소유자의 토큰을 쥐게 되고, 토큰이 PC 로 나가면 에이전트가 꺼낼 수 있다는 위험은 그 방식으로도 남기 때문입니다.
+
 **플러그인이 하는 일**
 
 - 어댑터가 Relay 에 붙을 때 게이트웨이 프로세스 환경에 넣습니다. 에이전트의 터미널 명령은 이 환경을 물려받습니다.
