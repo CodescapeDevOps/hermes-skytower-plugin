@@ -97,10 +97,18 @@ class TestScrubEnv:
         assert env["PATH"] == "/usr/bin"
         assert env["TERM"] == "xterm-256color" and env["COLORTERM"] == "truecolor"
         assert env["SKYTOWER_TERM"] == "1"
+        assert env["GCM_GUI_PROMPT"] == "0"
         if os.name == "nt":
             assert env["SystemRoot"] == "C:\\Windows" and env["USERPROFILE"] == "C:\\Users\\u"
         else:
             assert env["HOME"] == "/home/u" and env["LANG"] == "ko_KR.UTF-8"
+
+    def test_agent_git_guard_not_passed_to_web_terminal(self):
+        # 웹 터미널은 사람이 입력하는 PTY 라 git_guard 의 막기 값을 받지 않는다. 묻기는 터미널 안에서 한다.
+        env = st.scrub_env({"PATH": "/bin", "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+                            "GIT_ASKPASS": "", "SSH_ASKPASS": ""})
+        for name in ("GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE", "GIT_ASKPASS", "SSH_ASKPASS"):
+            assert name not in env
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX LANG default")
     def test_non_utf8_lang_replaced(self):

@@ -91,6 +91,9 @@ def scrub_env(source: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         if "utf" not in lang.lower():
             out["LANG"] = "C.UTF-8"
     out["SKYTOWER_TERM"] = "1"
+    # Git Credential Manager 가 로그인 창 대신 터미널 안에서 묻게 한다. 창은 에이전트 PC 화면에 떠서 브라우저의
+    # 사람은 볼 수 없고, git 이 그 창을 기다리며 멈춘다 (skytower #168). 터미널 안 질문이 안 되면 GCM 은 실패로 끝난다.
+    out["GCM_GUI_PROMPT"] = "0"
     return out
 
 

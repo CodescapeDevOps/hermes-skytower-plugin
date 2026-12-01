@@ -140,6 +140,7 @@ curl -fsSL .../install-skytower.sh | bash -s -- --ref v1.1.0
 | `SKYTOWER_ALLOW_ALL_USERS` | 아니오 | `true`면 모든 Skytower 사용자 허용. 설치 스크립트 기본값 `true` |
 | `SKYTOWER_ALLOWED_USERS` | 아니오 | 허용할 사용자 ID 목록(쉼표 구분). 허용 목록이 있으면 미인가 DM은 조용히 무시됩니다 |
 | `SKYTOWER_PRINT_PAIR_CODE` | 아니오 | 접속 시 페어링 코드를 터미널에 출력. `1` 출력, `0` 숨김 |
+| `SKYTOWER_GIT_PROMPT_GUARD` | 아니오 | 에이전트의 git 이 인증 창을 띄우지 않고 바로 실패하게 합니다 (기본 켜짐). `0` 이면 끔. [에이전트의 git 인증](#에이전트의-git-인증) 참고 |
 
 `config.yaml`의 `platforms.skytower` 아래에 토큰과 URL, 대화방별 스킬 바인딩(`channel_skill_bindings`, `default_skill`), 대화방 프롬프트(`channel_prompts`), 표시명(`channel_names`)을 둘 수도 있습니다. 예시는 [skytower/adapter.py](skytower/adapter.py) 머리말에 있습니다.
 
@@ -169,6 +170,41 @@ Relay 가 `relay:capabilities` 로 `usage_detail: true` 를 알리면, 답(`mess
 - 토큰은 종류별로 그대로 보냅니다. 비용에 맞춘 환산과 월 한도는 Relay 가 합니다 (skytower ADR 0016).
 - 백그라운드 검토(background_review)는 같은 세션 id 로 돌아서 그 호출도 쌓이고 다음 메시지에 실립니다.
 - 크론 작업은 Skytower 메시지가 아니라 여기 잡히지 않습니다.
+
+## 에이전트의 git 인증
+
+에이전트 PC 에는 로그인 창을 누를 사람이 없습니다. 그래서 에이전트가 실행한 git 이 자격 증명을 물어야 하면, 창을
+띄우고 기다리지 않고 바로 실패합니다. 그러면 에이전트가 "이 PC 에서 로그인을 한 번 해 달라" 고 안내합니다.
+Skytower 가 인증을 대신 주지는 않습니다. PC 에 이미 저장된 인증(Git Credential Manager, `gh auth setup-git`, SSH 키)은
+그대로 씁니다.
+
+**PC 주인이 한 번 할 일** — 에이전트(게이트웨이)를 돌리는 그 OS 계정으로:
+
+```bash
+gh auth login        # GitHub 로그인
+gh auth setup-git    # git 이 gh 의 인증을 쓰게 한다
+```
+
+또는 그 계정의 터미널에서 비공개 저장소에 `git pull` 을 한 번 직접 해서 Git Credential Manager 에 로그인해 둡니다.
+
+**플러그인이 하는 일**
+
+- 어댑터가 Relay 에 붙을 때 게이트웨이 프로세스 환경에 넣습니다. 에이전트의 터미널 명령은 이 환경을 물려받습니다.
+
+  | 이름 | 값 | 하는 일 |
+  |---|---|---|
+  | `GIT_TERMINAL_PROMPT` | `0` | git 이 터미널에서 사용자 이름·비밀번호를 묻지 않습니다 |
+  | `GCM_INTERACTIVE` | `never` | Git Credential Manager 가 로그인 창을 띄우지 않습니다. 저장된 인증은 씁니다 |
+  | `GIT_ASKPASS` · `SSH_ASKPASS` | 빈 값 | 묻는 도우미를 부르지 않습니다. 원래 값이 있으면 그대로 둡니다 |
+
+- 바뀌는 것은 게이트웨이 프로세스와 그 자식뿐입니다. 같은 PC 에서 사람이 여는 터미널의 git 은 예전처럼 로그인 창을 씁니다.
+  같은 게이트웨이에 붙은 다른 플랫폼(텔레그램 등)의 세션에도 적용됩니다.
+- git 이 인증 때문에 실패하면(`could not read Username`, `Authentication failed`, `Repository not found`,
+  `Permission denied (publickey)` 등) 출력 끝에 에이전트가 읽을 안내를 붙입니다. 다시 시도하지 말 것, 채팅으로 토큰을
+  받지 말 것, PC 주인에게 위 로그인을 부탁할 것. 종료 코드와 출력의 나머지는 그대로입니다.
+- 웹 터미널은 사람이 직접 입력하는 터미널이라 위 값을 넣지 않습니다. 대신 `GCM_GUI_PROMPT=0` 을 넣어, Git Credential
+  Manager 가 에이전트 PC 화면의 창 대신 터미널 안에서 묻게 합니다. 웹 터미널에서 로그인을 한 번 해 둘 수도 있습니다.
+- 사람이 화면을 보며 같은 게이트웨이를 쓰는 등 창이 필요하면 `SKYTOWER_GIT_PROMPT_GUARD=0` 을 넣고 게이트웨이를 재시작합니다.
 
 ## 게이트웨이 시작
 
@@ -233,6 +269,7 @@ skytower/               플러그인 본체 (이 디렉토리가 ~/.hermes/plugi
   adapter.py            SkyTowerAdapter — Socket.IO 접속, 메시지 중계, 스트리밍, 스레드, 공유 방, 페르소나 두 겹
   confinement.py        공유 프로젝트 방의 도구 호출을 소유자가 연 범위(파일·명령 권한, 작업 폴더) 안으로 제한하는 훅
   usage_report.py       API 호출마다 토큰을 세션 몫에 쌓아 답에 싣는 훅 (usage · context)
+  git_guard.py          에이전트의 git 이 인증 창 대신 바로 실패하게 하는 환경과, 실패 출력에 안내를 붙이는 훅
   skytower_files.py     웹 UI 파일 브라우저용 file:* 이벤트 핸들러
 scripts/                설치 스크립트 (bash, PowerShell, CMD)
 tests/                  pytest 스위트. upstream hermes-agent 체크아웃이 필요
