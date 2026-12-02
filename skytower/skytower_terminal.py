@@ -42,6 +42,17 @@ try:
 except Exception:  # pragma: no cover - 배포 환경 차이
     confinement = None
 
+try:
+    from . import worktree as room_worktree
+except Exception:  # pragma: no cover - 배포 환경 차이
+    room_worktree = None
+
+# 작업 폴더가 git worktree 인데 격리 수단이 그 공통 git 폴더를 묶지 못할 때 터미널 첫 줄에 보이는 안내 (ADR 0022).
+WORKTREE_GIT_NOTICE = (
+    "\r\n[skytower] 이 격리 터미널({backend})에서는 이 방 작업 폴더(git worktree)의 git 명령이 동작하지 않습니다. "
+    "파일 작업은 됩니다. git 은 에이전트에게 맡기거나 '안내선' 터미널을 쓰세요.\r\n"
+)
+
 logger = logging.getLogger(__name__)
 
 _IS_WINDOWS = os.name == "nt"
@@ -346,6 +357,8 @@ class TerminalHandler:
             "sandbox": spec["sandbox"],
             "guard": spec["guard"],
         })
+        if spec.get("notice"):
+            await self._emit("term:output", {"session_id": sid, "data": spec["notice"]})
         logger.info("terminal opened session=%s shell=%s confine=%s sandbox=%s cwd=%s user=%s",
                     sid, spec["shell"], spec["confine_applied"], spec["sandbox"], spec["cwd_display"],
                     (data.get("user") or {}).get("id"))
@@ -387,12 +400,19 @@ class TerminalHandler:
                     "sandbox_unavailable",
                     "이 PC 에는 격리 수단(bwrap · docker)이 없습니다. 프로젝트 설정에서 '안내선' 을 고르거나 docker 를 설치하세요.",
                 )
+            # 이슈 방의 작업 폴더가 git worktree 면 git 데이터는 기본 저장소의 .git 에 있다 (ADR 0022).
+            # bwrap 은 같은 경로로 그 폴더도 묶는다. 지금도 격리 터미널은 작업 폴더(= 저장소, .git 포함)를 쓰기로 묶으므로
+            # 새로 여는 범위가 아니다. docker·WSL 은 .git 파일의 절대 경로가 상자 안에서 맞지 않아 안내만 한다.
+            common_git = room_worktree.common_git_dir(local_wd) if room_worktree is not None else None
             if backend == "bwrap":
-                spec.update(self._bwrap_spec(sid, local_wd, home, env, session_dir, network, use_guard))
+                spec.update(self._bwrap_spec(sid, local_wd, home, env, session_dir, network, use_guard,
+                                             rw_extra=[common_git] if common_git else []))
             elif backend == "docker":
                 spec.update(self._docker_spec(sid, local_wd, env, session_dir, network))
             elif backend == "wsl":
                 spec.update(self._wsl_spec(sid, local_wd, env, session_dir, network))
+            if common_git and backend != "bwrap":
+                spec["notice"] = WORKTREE_GIT_NOTICE.format(backend=backend)
             spec["confine_applied"] = "sandbox"
             spec["sandbox"] = backend
             return spec
@@ -446,27 +466,31 @@ class TerminalHandler:
     # ── 격리 ──
 
     @staticmethod
-    def _bwrap_args(wd: str, home: str, ro_extra: List[str], network: bool) -> List[str]:
+    def _bwrap_args(wd: str, home: str, ro_extra: List[str], network: bool, rw_extra: Optional[List[str]] = None) -> List[str]:
         args = ["bwrap", "--ro-bind", "/usr", "/usr"]
         for p in ("/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/var/lib", "/snap", "/nix"):
             args += ["--ro-bind-try", p, p]
         for p in ro_extra:
             args += ["--ro-bind-try", p, p]
-        args += ["--bind", wd, wd, "--tmpfs", home, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        args += ["--bind", wd, wd]
+        # 작업 폴더가 git worktree 면 그 공통 git 폴더도 쓰기로 (커밋이 거기에 쓴다)
+        for p in rw_extra or []:
+            args += ["--bind", p, p]
+        args += ["--tmpfs", home, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                  "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--chdir", wd]
         if not network:
             args.append("--unshare-net")
         return args
 
     def _bwrap_spec(self, sid: str, wd: str, home: str, env: Dict[str, str], session_dir: str, network: bool,
-                    use_guard: bool) -> dict:
+                    use_guard: bool, rw_extra: Optional[List[str]] = None) -> dict:
         shell = "bash" if _which("bash") else "sh"
         guard = use_guard and shell == "bash"
         # 상자 안에서도 훅·검사기·파이썬이 보여야 한다: 세션 폴더, 플러그인 폴더, 지금 파이썬의 prefix 를 읽기 전용으로.
         ro_extra = [session_dir, str(PLUGIN_DIR), sys.prefix, sys.base_prefix]
         inner = self._shell_argv(shell, guard, session_dir, sid, wd, py=sys.executable,
                                  guard_py=str(PLUGIN_DIR / "term_guard.py"), env=env)
-        return {"argv": self._bwrap_args(wd, home, ro_extra, network) + inner, "shell": shell, "cwd": wd,
+        return {"argv": self._bwrap_args(wd, home, ro_extra, network, rw_extra) + inner, "shell": shell, "cwd": wd,
                 "cwd_display": wd, "guard": guard}
 
     @staticmethod

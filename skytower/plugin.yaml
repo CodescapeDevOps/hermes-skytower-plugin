@@ -44,3 +44,7 @@ optional_env:
     description: "Make the agent's git fail fast instead of opening a credential prompt or window (default on). Set 0 to turn off"
     prompt: "Stop agent git from showing credential prompts? (1/0)"
     password: false
+  - name: SKYTOWER_WORKTREE
+    description: "Give each issue room its own git worktree inside the project work folder (default on). Set 0 to keep issue rooms in the shared work folder"
+    prompt: "Give issue rooms their own git worktree? (1/0)"
+    password: false

@@ -81,7 +81,17 @@ except Exception as _git_guard_exc:  # pragma: no cover - 배포 환경 차이
     git_guard = None
     logging.getLogger(__name__).warning("skytower: git prompt guard unavailable: %s", _git_guard_exc)
 
+# 작업 방마다 작업 폴더(worktree.py, skytower ADR 0022)도 부가 기능이다. 없으면 하트비트에 알리지 않고, relay 는 공용 폴더를 쓴다.
+try:
+    from . import worktree as room_worktree
+except Exception as _worktree_exc:  # pragma: no cover - 배포 환경 차이
+    room_worktree = None
+    logging.getLogger(__name__).warning("skytower: room worktrees unavailable: %s", _worktree_exc)
+
 logger = logging.getLogger(__name__)
+
+# 첫 메시지에서 worktree 를 만드는 상한 (큰 저장소는 체크아웃이 오래 걸린다). git 명령마다 따로 상한이 있다.
+_WORKTREE_ENSURE_TIMEOUT = 180
 
 # 본문 앞쪽의 @멘션들. 제목을 만들 때 떼어 낸다 (relay 의 즉시 제목과 같은 규칙).
 _LEADING_MENTIONS = re.compile(r"^(?:@\S+\s*)+")
@@ -236,6 +246,15 @@ def _project_prompt(project: Optional[dict], participants: Optional[list]) -> Op
     if names:
         lines.append("참여자: " + ", ".join(names) + ". 메시지 앞의 [이름] 이 화자입니다.")
     return "\n".join(lines) or None
+
+
+def _worktree_prompt(outcome: Any) -> Optional[str]:
+    """이 방이 자기 git worktree 에서 일하면 그 브랜치를 지키라고 알린다 (skytower ADR 0022). 방마다 같은 문장이라 캐시가 산다."""
+    if outcome is None or getattr(outcome, "state", None) != "ready" or not getattr(outcome, "branch", None):
+        return None
+    return (f"이 방은 이 이슈 전용 git worktree(브랜치 `{outcome.branch}`)에서 일합니다. 위 작업 폴더가 그 worktree 입니다. "
+            "이 브랜치에서 커밋하고, 다른 브랜치로 바꾸지 마세요 (git checkout·switch 로 브랜치를 옮기지 않기). "
+            "같은 저장소의 다른 이슈 방은 다른 폴더와 브랜치를 씁니다.")
 
 
 def _personal_permissions_prompt(permissions: Any) -> Optional[str]:
@@ -438,6 +457,11 @@ class SkyTowerAdapter(BasePlatformAdapter):
         self._current_thread_root: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
             "skytower_current_thread_root", default=None
         )
+        # 작업 방의 worktree (worktree.py): 방(conversation_id) → 마지막 결과, 방 → relay 에 마지막으로 알린 상태.
+        # 만들기·지우기는 한 번에 하나만 (같은 브랜치를 원하는 방 둘이 동시에 와도 git 이 겹치지 않게).
+        self._room_worktrees: Dict[str, Any] = {}
+        self._worktree_reported: Dict[str, tuple] = {}
+        self._worktree_lock = asyncio.Lock()
         # 공유 프로젝트 방은 chat_type="group" 이다. 어댑터 쪽 세션 키 계산이 게이트웨이와
         # 같은 결과를 내도록 extra 에도 적어 둔다 (실제 분리 해제는 _handle_relay_message 의
         # 방 단위 thread_id 가 한다 — 게이트웨이는 전역 설정을 보기 때문).
@@ -495,6 +519,8 @@ class SkyTowerAdapter(BasePlatformAdapter):
         async def connect():
             self._intentional_disconnect = False
             self._relay_capabilities = {}
+            # relay 가 다시 시작됐을 수 있다 — 다음 메시지에서 worktree 상태를 다시 알린다
+            self._worktree_reported.clear()
             self._mark_connected()
             logger.info(
                 "SkyTower connected: %s (agentId=%s)",
@@ -584,6 +610,12 @@ class SkyTowerAdapter(BasePlatformAdapter):
                 await self._file_handler.handle_delete(data)
             except Exception:
                 logger.exception("file:delete handler error — data=%s", data)
+
+        # ── 작업 방의 worktree 지우기 (skytower ADR 0022) — 돌려준 값이 ack 로 간다 ──
+
+        @self._sio.on("worktree:remove")
+        async def on_worktree_remove(data: dict):
+            return await self._remove_room_worktree(data if isinstance(data, dict) else {})
 
         # ── 웹 터미널 (term:*) ───────────────────────────────────────────────
 
@@ -709,6 +741,20 @@ class SkyTowerAdapter(BasePlatformAdapter):
         if data.get("title_wanted") and conv_str:
             self._spawn_conversation_title(conv_str, data.get("content") or "")
 
+        # 이슈에서 시작한 공유 방 (skytower ADR 0022): Hermes 에 넘기기 전에 이 방의 git worktree 를 만들거나 이어 쓴다.
+        # 준비되면 project.workdir 를 그 폴더로 바꿔 프롬프트·confinement 가 그 폴더를 쓴다. 만들지 못하면 넘기지 않고
+        # 방에 까닭을 남긴다 — 조용히 공용 폴더로 돌아가면 다른 이슈 방과 브랜치·파일이 섞인다.
+        room_wt = None
+        if shared and isinstance(data.get("worktree"), dict):
+            room_wt = await self._ensure_room_worktree(conv_str, data)
+            if room_wt is not None and room_wt.state == "failed":
+                await self._reply_worktree_failure(conv_str, data, room_wt)
+                return
+            if room_wt is not None and room_wt.state == "ready" and isinstance(data.get("project"), dict):
+                data = {**data, "project": {**data["project"], "workdir": room_wt.path}}
+            else:
+                room_wt = None
+
         if shared:
             chat_id = _shared_chat_id(self._agent_id, conv_str)
         elif conv_str:
@@ -739,7 +785,8 @@ class SkyTowerAdapter(BasePlatformAdapter):
         # 이슈에서 시작한 방이면 그 이슈·PR (작업 3단계) — 프로젝트 겹 뒤, 설정의 channel_prompts 앞
         work_prompt = _work_item_prompt(data.get("work_items"))
         channel_prompt = _join_prompt_layers(
-            agent_persona, project_prompt, work_prompt, resolve_channel_prompt(extra, _lookup_id, _parent_id)
+            agent_persona, project_prompt, _worktree_prompt(room_wt), work_prompt,
+            resolve_channel_prompt(extra, _lookup_id, _parent_id),
         )
         # 지문은 성격·역할 본문만 본다 — 참여자가 바뀌어 project_prompt 가 달라진 것은 "역할 갱신" 이 아니다.
         _proj = data.get("project") if shared and isinstance(data.get("project"), dict) else {}
@@ -959,6 +1006,99 @@ class SkyTowerAdapter(BasePlatformAdapter):
                 "type": "text",
                 "target_conversation_id": int(conv_id),
             })
+
+    # ── 작업 방의 worktree (worktree.py, skytower ADR 0022) ──────────────────
+
+    async def _ensure_room_worktree(self, conv_str: str, data: dict) -> Any:
+        """이 방의 worktree 를 준비하고 결과(Outcome)를 relay 에 알린다. 기능이 꺼져 있으면 None (지금처럼 공용 폴더)."""
+        if room_worktree is None or not room_worktree.enabled():
+            return None
+        spec = data.get("worktree") or {}
+        project = data.get("project") if isinstance(data.get("project"), dict) else {}
+        base = project.get("base_workdir") or project.get("workdir")
+        branch = spec.get("branch") if isinstance(spec.get("branch"), str) else ""
+        def usable(outcome: Any) -> bool:
+            return (outcome is not None and outcome.state == "ready" and outcome.branch == branch
+                    and bool(outcome.local_path) and os.path.isdir(outcome.local_path))
+
+        cached = self._room_worktrees.get(conv_str)
+        # 이미 준비된 폴더가 그대로 있으면 git 을 부르지 않는다 (메시지마다 오는 요청)
+        if usable(cached):
+            return cached
+        async with self._worktree_lock:
+            # 같은 방의 앞 메시지가 막 만들었으면 그것을 쓴다 (처음 만드는 동안 메시지가 또 온 경우)
+            cached = self._room_worktrees.get(conv_str)
+            if usable(cached):
+                return cached
+            # 처음 만들거나 실패 뒤 다시 할 때만 "준비 중" — 쓰지 않는 방(unsupported)은 조용히 다시 본다
+            if cached is None or cached.state != "unsupported":
+                await self._report_worktree(conv_str, room_worktree.Outcome("creating", branch))
+            try:
+                outcome = await asyncio.wait_for(asyncio.to_thread(room_worktree.ensure, base, spec),
+                                                 timeout=_WORKTREE_ENSURE_TIMEOUT)
+            except asyncio.TimeoutError:
+                outcome = room_worktree.Outcome("failed", branch, "timeout", "작업 폴더를 준비하는 데 너무 오래 걸립니다.")
+            except Exception as exc:  # pragma: no cover - 방어
+                logger.exception("skytower worktree: ensure failed conv=%s", conv_str)
+                outcome = room_worktree.Outcome("failed", branch, "plugin_error", f"플러그인 오류: {exc}")
+            self._room_worktrees[conv_str] = outcome
+        logger.info("skytower worktree: conv=%s state=%s branch=%s path=%s code=%s",
+                    conv_str, outcome.state, outcome.branch, outcome.path, outcome.code)
+        await self._report_worktree(conv_str, outcome)
+        return outcome
+
+    async def _report_worktree(self, conv_str: str, outcome: Any) -> None:
+        """relay 에 worktree:status. 같은 상태를 거듭 알리지 않는다 (다시 붙으면 다시 알린다)."""
+        if not self._sio or not self._sio.connected:
+            return
+        payload = outcome.status(int(conv_str))
+        key = (payload.get("state"), payload.get("path"), payload.get("code"), payload.get("branch"))
+        if self._worktree_reported.get(conv_str) == key:
+            return
+        self._worktree_reported[conv_str] = key
+        try:
+            ack = await self._sio.call("worktree:status", payload, timeout=5)
+            if isinstance(ack, dict) and not ack.get("ok"):
+                logger.warning("skytower worktree: relay ignored status conv=%s: %s", conv_str, ack.get("error"))
+        except Exception as exc:
+            self._worktree_reported.pop(conv_str, None)
+            logger.debug("skytower worktree: status not sent conv=%s: %s", conv_str, exc)
+
+    async def _reply_worktree_failure(self, conv_str: str, data: dict, outcome: Any) -> None:
+        """worktree 를 만들지 못해 메시지를 넘기지 않았다고 방에 답한다. 그 사람 메시지에 대한 답으로 남겨 relay 의 대기열도 비운다."""
+        if not self._sio or not self._sio.connected:
+            return
+        text = (f"⚠️ 이 방의 작업 폴더(git worktree, 브랜치 `{outcome.branch}`)를 준비하지 못해 이 메시지를 처리하지 않았습니다.\n\n"
+                f"{outcome.message or outcome.code}\n\n고친 뒤 메시지를 다시 보내 주세요.")
+        payload: Dict[str, Any] = {"content": text, "type": "text", "target_conversation_id": int(conv_str)}
+        rid = _reply_to_id(str(data.get("id"))) if data.get("id") not in (None, "") else None
+        if rid is not None:
+            payload["reply_to_id"] = rid
+        root = _reply_to_id(str(data.get("thread_root_id"))) if data.get("thread_root_id") not in (None, "") else None
+        if root is not None:
+            payload["target_thread_root_id"] = root
+        try:
+            await self._sio.emit("message_done", payload)
+        except Exception as exc:  # pragma: no cover - 방어
+            logger.warning("skytower worktree: failure reply not sent conv=%s: %s", conv_str, exc)
+
+    async def _remove_room_worktree(self, data: dict) -> Dict[str, Any]:
+        """relay 의 worktree:remove. 바뀐 파일이 있으면 지우지 않는다 (dirty). 지웠으면 그 폴더를 쓰던 캐시를 비운다."""
+        if room_worktree is None:
+            return {"ok": False, "code": "unsupported"}
+        async with self._worktree_lock:
+            try:
+                res = await asyncio.to_thread(room_worktree.remove, data.get("repo_dir"), data.get("path"))
+            except Exception as exc:  # pragma: no cover - 방어
+                logger.exception("skytower worktree: remove failed")
+                res = {"ok": False, "code": "git_error", "message": str(exc)}
+        if res.get("ok") or res.get("code") == "not_worktree":
+            for conv, outcome in list(self._room_worktrees.items()):
+                if getattr(outcome, "path", None) == data.get("path"):
+                    self._room_worktrees.pop(conv, None)
+                    self._worktree_reported.pop(conv, None)
+        logger.info("skytower worktree: remove path=%s → %s", data.get("path"), res)
+        return res
 
     # ── /chatid ───────────────────────────────────────────────────────────────
 
@@ -1266,7 +1406,10 @@ class SkyTowerAdapter(BasePlatformAdapter):
         않으므로 relay·웹보다 먼저 배포해도 된다.
         """
         # 이 PC 가 지원하는 터미널 기능 (pty·guard 셸·격리 수단). 첫 조사만 느리고 그 뒤는 캐시.
-        capabilities = {"terminal": self._terminal_handler.capabilities()}
+        capabilities: Dict[str, Any] = {"terminal": self._terminal_handler.capabilities()}
+        # 작업 방마다 worktree (ADR 0022). 이것이 있어야 relay 가 메시지에 worktree 를 싣는다. SKYTOWER_WORKTREE=0 이면 알리지 않는다.
+        if room_worktree is not None and room_worktree.enabled():
+            capabilities["worktree"] = {"version": 1}
         try:
             import psutil
         except ImportError:

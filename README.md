@@ -141,6 +141,7 @@ curl -fsSL .../install-skytower.sh | bash -s -- --ref v1.1.0
 | `SKYTOWER_ALLOWED_USERS` | 아니오 | 허용할 사용자 ID 목록(쉼표 구분). 허용 목록이 있으면 미인가 DM은 조용히 무시됩니다 |
 | `SKYTOWER_PRINT_PAIR_CODE` | 아니오 | 접속 시 페어링 코드를 터미널에 출력. `1` 출력, `0` 숨김 |
 | `SKYTOWER_GIT_PROMPT_GUARD` | 아니오 | 에이전트의 git 이 인증 창을 띄우지 않고 바로 실패하게 합니다 (기본 켜짐). `0` 이면 끔. [에이전트의 git 인증](#에이전트의-git-인증) 참고 |
+| `SKYTOWER_WORKTREE` | 아니오 | 이슈 방마다 작업 폴더 안에 git worktree 를 따로 둡니다 (기본 켜짐). `0` 이면 이슈 방도 공용 작업 폴더를 씁니다. [이슈 방마다 작업 폴더](#이슈-방마다-작업-폴더-git-worktree) 참고 |
 
 `config.yaml`의 `platforms.skytower` 아래에 토큰과 URL, 대화방별 스킬 바인딩(`channel_skill_bindings`, `default_skill`), 대화방 프롬프트(`channel_prompts`), 표시명(`channel_names`)을 둘 수도 있습니다. 예시는 [skytower/adapter.py](skytower/adapter.py) 머리말에 있습니다.
 
@@ -230,6 +231,35 @@ Skytower 가 GitHub 토큰을 보관했다가 에이전트에 건네주는 방�
   Manager 가 에이전트 PC 화면의 창 대신 터미널 안에서 묻게 합니다. 웹 터미널에서 로그인을 한 번 해 둘 수도 있습니다.
 - 사람이 화면을 보며 같은 게이트웨이를 쓰는 등 창이 필요하면 `SKYTOWER_GIT_PROMPT_GUARD=0` 을 넣고 게이트웨이를 재시작합니다.
 
+## 이슈 방마다 작업 폴더 (git worktree)
+
+Skytower 에서 GitHub 이슈·PR 로 시작한 공유 프로젝트 방은 그 방만의 git worktree 에서 일합니다 (skytower ADR 0022).
+같은 프로젝트에서 이슈 둘을 동시에 해도 브랜치와 파일이 섞이지 않습니다.
+
+```
+D:\proj\                              ← 프로젝트 작업 폴더 (기본 폴더, main)
+D:\proj\.worktrees\issue-169-room-worktree\   ← #169 방 (브랜치 issue-169-room-worktree)
+D:\proj\.worktrees\issue-170\                 ← #170 방 (한글 제목이면 issue-<번호>)
+D:\proj\.worktrees\feat-login\                ← head 가 feat/login 인 PR 방
+```
+
+- 플러그인이 하트비트에 `capabilities.worktree` 를 알리면, Relay 가 그 방의 메시지에 저장소와 브랜치를 싣습니다.
+  방의 첫 메시지에서 플러그인이 worktree 를 만들고, 그 뒤로는 그 폴더가 방의 작업 폴더입니다 (에이전트의 도구 제한,
+  Skytower 웹의 파일 보관함과 웹 터미널 모두).
+- 저장소는 작업 폴더 자체이거나 바로 아래 폴더의 클론 중 원격 주소가 그 GitHub 저장소인 것을 씁니다.
+  작업 폴더가 저장소의 하위 폴더이거나 클론을 못 찾으면 지금처럼 공용 작업 폴더를 씁니다.
+- 새 이슈 브랜치는 `git fetch` 뒤 원격의 기본 브랜치에서 추적 없이 만듭니다. fetch 가 실패하면 PC 에 있던 것으로
+  만들고 웹에 알립니다. PR 방은 원격의 그 브랜치를 추적합니다. 포크에서 온 PR 은 공용 폴더를 씁니다.
+- `.worktrees/` 는 기본 폴더의 `.git/info/exclude` 에 더해 `git status` 에 나오지 않게 합니다.
+- 같은 브랜치를 원하는 방(지웠다가 다시 시작한 방, 그 이슈의 PR 방)은 같은 폴더를 이어 씁니다.
+  그 브랜치가 기본 폴더에 체크아웃돼 있으면 만들지 않고, 방에 "다른 브랜치로 바꾼 뒤 다시 보내라" 고 답합니다.
+  만들지 못하면 그 메시지는 에이전트에게 넘기지 않습니다 — 공용 폴더에서 일하면 다른 방과 섞이기 때문입니다.
+- 방이나 프로젝트를 지워 그 폴더를 쓰는 방이 없어지면 Relay 가 지우라고 합니다. 바뀐 파일이 있으면 지우지 않고 남겨,
+  같은 이슈를 다시 시작하면 이어 씁니다. 브랜치는 지우지 않습니다.
+- 격리 터미널: bwrap 은 공통 git 폴더(`<저장소>/.git`)도 묶어 worktree 에서 git 이 됩니다. docker·WSL 격리 터미널에서는
+  `.git` 파일의 절대 경로가 상자 안에서 맞지 않아 git 이 되지 않습니다 (첫 줄에 안내).
+- 끄려면 `SKYTOWER_WORKTREE=0` 을 넣고 게이트웨이를 재시작합니다.
+
 ## 게이트웨이 시작
 
 ```bash
@@ -294,6 +324,7 @@ skytower/               플러그인 본체 (이 디렉토리가 ~/.hermes/plugi
   confinement.py        공유 프로젝트 방의 도구 호출을 소유자가 연 범위(파일·명령 권한, 작업 폴더) 안으로 제한하는 훅
   usage_report.py       API 호출마다 토큰을 세션 몫에 쌓아 답에 싣는 훅 (usage · context)
   git_guard.py          에이전트의 git 이 인증 창 대신 바로 실패하게 하는 환경과, 실패 출력에 안내를 붙이는 훅
+  worktree.py           이슈 방마다 작업 폴더 안에 git worktree 를 만들고·이어 쓰고·지운다 (skytower ADR 0022)
   skytower_files.py     웹 UI 파일 브라우저용 file:* 이벤트 핸들러
 scripts/                설치 스크립트 (bash, PowerShell, CMD)
 tests/                  pytest 스위트. upstream hermes-agent 체크아웃이 필요
