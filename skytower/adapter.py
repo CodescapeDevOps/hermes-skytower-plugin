@@ -37,6 +37,7 @@ import base64
 import contextvars
 import json
 import logging
+import mimetypes
 import os
 import platform
 import re
@@ -1210,10 +1211,22 @@ class SkyTowerAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
+        return await self._send_done(chat_id, content, reply_to)
+
+    async def _send_done(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        attachment: Optional[Dict[str, str]] = None,
+    ) -> SendResult:
+        """message_done 하나를 보낸다. attachment 는 relay 에 올려 둔 첨부(file_path · file_name · mime_type)."""
         if not self._sio or not self._sio.connected:
             return SendResult(success=False, error="Not connected to Skytower Relay")
 
         payload: Dict[str, Any] = {"content": content, "type": "text"}
+        if attachment:
+            payload.update(attachment)
         payload.update(self._chat_id_targets(chat_id))
         # 어떤 사용자 메시지에 대한 답인지 relay에 남긴다 (message.reply_to_id)
         rid = _reply_to_id(reply_to)
@@ -1249,6 +1262,96 @@ class SkyTowerAdapter(BasePlatformAdapter):
         except Exception as e:
             self._put_back_usage(usage_key, usage_fields)
             return SendResult(success=False, error=str(e))
+
+    # ── 첨부 보내기 (skytower #201) ───────────────────────────────────────────
+    #
+    # 에이전트가 만든 그림·영상·파일을 relay 에 올리고(POST /api/agents/attachments), 돌려받은 경로를
+    # message_done 의 file_path 에 실어 보낸다. 캡션과 첨부가 한 메시지가 되고, 파일이 relay 에 있어서
+    # 이 PC 가 꺼져 있어도 방에서 보인다. relay 가 attachments 기능을 알리지 않거나(구버전) 올리기에
+    # 실패하면 Hermes 기본 동작(전달 실패 안내)으로 돌아간다.
+
+    _ATTACHMENT_UPLOAD_TIMEOUT = 120
+
+    async def _upload_attachment(self, path: str, file_name: Optional[str] = None) -> Optional[Dict[str, str]]:
+        """파일을 relay 에 올린다. message_done 에 실을 필드를, 올리지 못하면 None 을 돌려준다."""
+        if not self._relay_capabilities.get("attachments"):
+            logger.info("skytower: relay does not accept attachments — falling back")
+            return None
+        local = _Path(os.path.expanduser(str(path)))
+        name = file_name or local.name
+        mime = mimetypes.guess_type(name)[0] or mimetypes.guess_type(local.name)[0] or "application/octet-stream"
+        try:
+            data = await asyncio.to_thread(local.read_bytes)
+            import httpx
+            async with httpx.AsyncClient(timeout=self._ATTACHMENT_UPLOAD_TIMEOUT) as client:
+                resp = await client.post(
+                    f"{self._relay_url.rstrip('/')}/api/agents/attachments",
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    files={"file": (name, data, mime)},
+                )
+            if resp.status_code != 201:
+                logger.warning("skytower: attachment upload refused: %s %s", resp.status_code, resp.text[:200])
+                return None
+            stored = resp.json()
+            if not stored.get("file_path"):
+                logger.warning("skytower: attachment upload returned no file_path")
+                return None
+            return {
+                "file_path": stored["file_path"],
+                "file_name": stored.get("file_name") or name,
+                "mime_type": stored.get("mime_type") or mime,
+            }
+        except Exception as exc:
+            # 경로는 로그에만 남긴다 (대화로 나가면 PC 폴더 구조가 드러난다)
+            logger.warning("skytower: attachment upload failed for %s: %s", local, exc)
+            return None
+
+    async def _send_attachment(
+        self, chat_id: str, path: str, caption: Optional[str], reply_to: Optional[str],
+        file_name: Optional[str] = None,
+    ) -> Optional[SendResult]:
+        """첨부 하나를 방에 보낸다. 올리지 못했으면 None (부르는 쪽이 기본 동작으로 돌아간다)."""
+        attachment = await self._upload_attachment(path, file_name)
+        if attachment is None:
+            return None
+        return await self._send_done(chat_id, caption or "", reply_to, attachment)
+
+    async def send_image_file(
+        self, chat_id: str, image_path: str, caption: Optional[str] = None,
+        reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None, **kwargs,
+    ) -> SendResult:
+        sent = await self._send_attachment(chat_id, image_path, caption, reply_to)
+        if sent is not None:
+            return sent
+        return await super().send_image_file(chat_id, image_path, caption, reply_to, metadata, **kwargs)
+
+    async def send_video(
+        self, chat_id: str, video_path: str, caption: Optional[str] = None,
+        reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None, **kwargs,
+    ) -> SendResult:
+        sent = await self._send_attachment(chat_id, video_path, caption, reply_to)
+        if sent is not None:
+            return sent
+        return await super().send_video(chat_id, video_path, caption, reply_to, metadata, **kwargs)
+
+    async def send_voice(
+        self, chat_id: str, audio_path: str, caption: Optional[str] = None,
+        reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None, **kwargs,
+    ) -> SendResult:
+        sent = await self._send_attachment(chat_id, audio_path, caption, reply_to)
+        if sent is not None:
+            return sent
+        return await super().send_voice(chat_id, audio_path, caption, reply_to, metadata, **kwargs)
+
+    async def send_document(
+        self, chat_id: str, file_path: str, caption: Optional[str] = None,
+        file_name: Optional[str] = None, reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None, **kwargs,
+    ) -> SendResult:
+        sent = await self._send_attachment(chat_id, file_path, caption, reply_to, file_name=file_name)
+        if sent is not None:
+            return sent
+        return await super().send_document(chat_id, file_path, caption, file_name, reply_to, metadata, **kwargs)
 
     async def edit_message(
         self,

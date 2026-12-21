@@ -172,6 +172,16 @@ Relay 가 `relay:capabilities` 로 `usage_detail: true` 를 알리면, 답(`mess
 - 백그라운드 검토(background_review)는 같은 세션 id 로 돌아서 그 호출도 쌓이고 다음 메시지에 실립니다.
 - 크론 작업은 Skytower 메시지가 아니라 여기 잡히지 않습니다.
 
+## 그림·파일 보내기
+
+에이전트가 만든 그림·영상·음성·파일(답 안의 `MEDIA:<경로>`)을 방에 보냅니다. Relay 가 `relay:capabilities` 로
+`attachments: true` 를 알리면, 파일을 Relay 에 올리고(`POST /api/agents/attachments`, 에이전트 토큰) 돌려받은 경로를
+답(`message_done`)의 `file_path` 에 실어 보냅니다. 캡션과 첨부가 한 메시지가 되고, 파일을 Relay 가 보관하므로 이 PC 가
+꺼져 있어도 방에서 보입니다 (skytower #201).
+
+Relay 가 구버전이거나 올리기에 실패하면(크기 한도 초과 등) 전처럼 "전달하지 못했다"는 안내만 나갑니다. 실패 사유는
+게이트웨이 로그에 남고, PC 의 파일 경로는 대화로 나가지 않습니다.
+
 ## 에이전트의 git 인증
 
 에이전트 PC 에는 로그인 창을 누를 사람이 없습니다. 그래서 에이전트가 실행한 git 이 자격 증명을 물어야 하면, 창을
