@@ -160,3 +160,92 @@ class TestFallback:
         payloads = _done_payloads(adapter)
         assert all("file_path" not in p for p in payloads)
         assert all(str(tmp_path) not in (p.get("content") or "") for p in payloads), "PC 경로는 대화로 나가지 않는다"
+
+
+class TestLocalImagesInBody:
+    """본문에 `![설명](PC 경로)` 로 적은 그림을 relay 에 올려 첨부로 바꾼다."""
+
+    @pytest.mark.asyncio
+    async def test_local_image_becomes_the_attachment_of_that_reply(self, tmp_path):
+        image = tmp_path / "cat.svg"
+        image.write_bytes(b"<svg/>")
+        adapter = _adapter()
+        client, post = _relay()
+
+        with client:
+            result = await adapter.send(CHAT, f"그렸어요.\n\n![사과하는 고양이]({image})\n\n끝.", reply_to="42")
+
+        assert result.success is True
+        assert post.call_args[1]["files"]["file"][0] == "cat.svg"
+        payloads = _done_payloads(adapter)
+        assert len(payloads) == 1
+        assert payloads[0]["content"] == "그렸어요.\n\n끝."
+        assert payloads[0]["file_path"] == STORED["file_path"]
+
+    @pytest.mark.asyncio
+    async def test_more_images_follow_as_their_own_messages(self, tmp_path):
+        first, second = tmp_path / "a.png", tmp_path / "b.jpg"
+        first.write_bytes(b"A")
+        second.write_bytes(b"B")
+        adapter = _adapter()
+        client, post = _relay()
+
+        with client:
+            await adapter.send(CHAT, f"![a]({first}) ![b]({second}) ![a again]({first})")
+
+        assert post.call_count == 2, "the same file is uploaded once"
+        payloads = _done_payloads(adapter)
+        assert [p["content"] for p in payloads] == ["", ""]
+        assert all(p["file_path"] == STORED["file_path"] for p in payloads)
+
+    @pytest.mark.asyncio
+    async def test_web_images_missing_files_and_other_types_stay_in_the_body(self, tmp_path):
+        note = tmp_path / "note.txt"
+        note.write_bytes(b"x")
+        adapter = _adapter()
+        client, post = _relay()
+        body = f"![web](https://example.com/a.png) ![gone]({tmp_path / 'gone.png'}) ![rel](out/a.png) ![txt]({note})"
+
+        with client:
+            await adapter.send(CHAT, body)
+
+        post.assert_not_called()
+        assert _done_payloads(adapter)[0]["content"] == body
+        assert "file_path" not in _done_payloads(adapter)[0]
+
+    @pytest.mark.asyncio
+    async def test_body_is_untouched_when_the_upload_fails_or_relay_is_old(self, tmp_path):
+        image = tmp_path / "cat.png"
+        image.write_bytes(b"A")
+        body = f"![cat]({image})"
+
+        adapter = _adapter()
+        client, _post = _relay(status=413)
+        with client:
+            await adapter.send(CHAT, body)
+        assert _done_payloads(adapter)[0]["content"] == body
+
+        old = _adapter(capabilities={})
+        client, post = _relay()
+        with client:
+            await old.send(CHAT, body)
+        post.assert_not_called()
+        assert _done_payloads(old)[0]["content"] == body
+
+    @pytest.mark.asyncio
+    async def test_streamed_reply_lifts_images_on_the_final_edit(self, tmp_path):
+        image = tmp_path / "cat.png"
+        image.write_bytes(b"A")
+        adapter = _adapter(capabilities={"attachments": True, "edit_message": True})
+        adapter._sio.call = AsyncMock(return_value={"success": True})
+        client, post = _relay()
+
+        with client:
+            await adapter.edit_message(CHAT, "9", f"그리는 중 ![cat]({image})")
+            post.assert_not_called()
+            await adapter.edit_message(CHAT, "9", f"그렸어요.\n\n![cat]({image})", finalize=True)
+
+        edits = [c[0][1] for c in adapter._sio.call.call_args_list if c[0][0] == "message_edit"]
+        assert edits[-1]["content"] == "그렸어요."
+        done = _done_payloads(adapter)
+        assert len(done) == 1 and done[0]["content"] == "" and done[0]["file_path"] == STORED["file_path"]

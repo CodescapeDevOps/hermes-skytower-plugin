@@ -1211,7 +1211,12 @@ class SkyTowerAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        return await self._send_done(chat_id, content, reply_to)
+        # 본문의 `![설명](PC 의 그림 경로)` 는 relay 에 올려 첨부로 바꾼다 — 첫 그림은 이 답에, 나머지는 뒤따르는 메시지로
+        content, attachments = await self._lift_local_images(content)
+        result = await self._send_done(chat_id, content, reply_to, attachments[0] if attachments else None)
+        for attachment in attachments[1:]:
+            await self._send_done(chat_id, "", reply_to, attachment)
+        return result
 
     async def _send_done(
         self,
@@ -1306,6 +1311,55 @@ class SkyTowerAdapter(BasePlatformAdapter):
             logger.warning("skytower: attachment upload failed for %s: %s", local, exc)
             return None
 
+    # 에이전트는 그림을 MEDIA: 대신 본문에 `![설명](/home/me/out/a.png)` 로 적기도 한다. 그대로 두면 웹은 이 PC 가
+    # 켜져 있을 때만 그림을 받아 오고, svg 는 Hermes 가 그림으로 다루지도 않는다. 그런 그림을 relay 에 올리고
+    # 본문에서는 그 문법을 뺀다. 올리지 못한 그림은 본문에 그대로 남는다 (웹이 PC 에서 받아 그린다).
+
+    _LOCAL_IMAGE_MD = re.compile(r"!\[[^\]\n]*\]\(\s*<?([^)\n<>]+?)>?\s*\)")
+    _LOCAL_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"})
+    _LOCAL_IMAGE_LIMIT = 5
+
+    @classmethod
+    def _local_image_path(cls, target: str) -> Optional[_Path]:
+        """그림 문법의 주소가 이 PC 에 있는 그림 파일이면 그 경로. 웹 주소·상대 경로·없는 파일은 None."""
+        raw = target.strip()
+        if re.match(r"^file:", raw, re.I):
+            raw = re.sub(r"^file:(//)?", "", raw, flags=re.I)
+            if re.match(r"^/[a-zA-Z]:[\\/]", raw):
+                raw = raw[1:]
+        elif re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+:", raw) and not re.match(r"^[a-zA-Z]:[\\/]", raw):
+            return None
+        try:
+            local = _Path(os.path.expanduser(raw))
+            if local.suffix.lower() not in cls._LOCAL_IMAGE_EXTS or not local.is_absolute() or not local.is_file():
+                return None
+            return local
+        except (OSError, ValueError):
+            return None
+
+    async def _lift_local_images(self, content: str) -> tuple:
+        """``(그림 문법을 뺀 본문, [올린 첨부])``. 올린 것이 없으면 본문은 그대로다."""
+        if not content or "![" not in content or not self._relay_capabilities.get("attachments"):
+            return content, []
+        attachments: List[Dict[str, str]] = []
+        uploaded: Dict[str, bool] = {}
+        for match in self._LOCAL_IMAGE_MD.finditer(content):
+            target = match.group(1)
+            if target in uploaded or len(attachments) >= self._LOCAL_IMAGE_LIMIT:
+                continue
+            local = self._local_image_path(target)
+            if local is None:
+                continue
+            attachment = await self._upload_attachment(str(local))
+            uploaded[target] = attachment is not None
+            if attachment is not None:
+                attachments.append(attachment)
+        if not attachments:
+            return content, []
+        stripped = self._LOCAL_IMAGE_MD.sub(lambda m: "" if uploaded.get(m.group(1)) else m.group(0), content)
+        stripped = re.sub(r"\n{3,}", "\n\n", stripped).strip()
+        return stripped, attachments
+
     async def _send_attachment(
         self, chat_id: str, path: str, caption: Optional[str], reply_to: Optional[str],
         file_name: Optional[str] = None,
@@ -1367,6 +1421,11 @@ class SkyTowerAdapter(BasePlatformAdapter):
         if not self._sio or not self._sio.connected:
             return SendResult(success=False, error="Not connected to Skytower Relay")
 
+        # 스트리밍 답은 편집으로 끝난다. 마지막 편집에서 본문의 PC 그림을 올리고, 편집이 끝난 뒤 첨부 메시지로 잇는다.
+        attachments: List[Dict[str, str]] = []
+        if finalize:
+            content, attachments = await self._lift_local_images(content)
+
         payload: Dict[str, Any] = {
             "message_id": message_id,
             "content": content,
@@ -1387,6 +1446,9 @@ class SkyTowerAdapter(BasePlatformAdapter):
             success = ack.get("success", True) if isinstance(ack, dict) else True
             if not success:
                 self._put_back_usage(usage_key, usage_fields)
+            if success:
+                for attachment in attachments:
+                    await self._send_done(chat_id, "", None, attachment)
             return SendResult(success=bool(success), message_id=message_id)
         except Exception as e:
             self._put_back_usage(usage_key, usage_fields)
